@@ -41,8 +41,6 @@ enum PlayMode
 	MODE_RANDOM
 };
 
-
-
 static const int kMp3SampleRates[4][3] = {
 	{ 11025, 12000,  8000 }, // MPEG 2.5 (ver = 0)
 	{     0,     0,     0 }, // Reservado (ver = 1)
@@ -207,24 +205,54 @@ static bool prepareAudioForTrack(const char *filepath, int bufferSize)
 	currentTrackFreq = trackFreq;
 	currentTrackChannels = trackCh;
 
-	if (!audioInitialized)
+	bool needsReinit = !audioInitialized ||
+					   (activeAudioFreq != trackFreq) ||
+					   (activeAudioChannels != trackCh);
+
+	if (needsReinit)
 	{
-		int baseFreq = 44100;
-		int baseCh = 2;
-		if (!mixer.init(baseFreq, baseCh, bufferSize))
+		if (audioInitialized)
 		{
-			audioInitialized = false;
-			activeAudioFreq = 0;
-			activeAudioChannels = 0;
-			return false;
+			mixer.stopMusic();
 		}
-		audioInitialized = true;
-		activeAudioFreq = baseFreq;
-		activeAudioChannels = baseCh;
+
+		if (!mixer.init(trackFreq, trackCh, bufferSize))
+		{
+			printf("Aviso: No se pudo reabrir mixer a %d Hz (%d ch), reintentando 44100 Hz\n",
+				   trackFreq, trackCh);
+
+			if (!audioInitialized)
+			{
+				if (!mixer.init(44100, 2, bufferSize))
+				{
+					audioInitialized = false;
+					activeAudioFreq = 0;
+					activeAudioChannels = 0;
+					return false;
+				}
+				audioInitialized = true;
+				activeAudioFreq = 44100;
+				activeAudioChannels = 2;
+			}
+			else if (activeAudioFreq > 0 && activeAudioChannels > 0)
+			{
+				mixer.init(activeAudioFreq, activeAudioChannels, bufferSize);
+			}
+		}
+		else
+		{
+			audioInitialized = true;
+			activeAudioFreq = trackFreq;
+			activeAudioChannels = trackCh;
+		}
+	}
+
+	if (audioInitialized)
+	{
 		mixer.setMusicVolume(volume);
 	}
 
-	return true;
+	return audioInitialized;
 }
 
 static void formatTruncated(char *outBuf, size_t outSize, const char *src, size_t maxChars)
