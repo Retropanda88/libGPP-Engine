@@ -1,0 +1,50 @@
+#ifndef INPUT_TYPES_H
+#define INPUT_TYPES_H
+
+// --------------------------------------------------
+// Tipos básicos
+// --------------------------------------------------
+#include <engine/types.h>
+typedef int bool32;
+
+#define INPUT_TRUE  1
+#define INPUT_FALSE 0
+
+// --------------------------------------------------
+// Configuración del sistema
+// --------------------------------------------------
+
+#define INPUT_MAX_PLAYERS 2
+#define INPUT_MAX_BUTTONS 32
+
+// --------------------------------------------------
+// Botones abstractos del engine
+// --------------------------------------------------
+enum InputButton
+{
+    BUTTON_A = 0,
+    BUTTON_B,
+    BUTTON_X,
+    BUTTON_Y,
+
+    BUTTON_L1,
+    BUTTON_R1,
+
+    BUTTON_START,
+    BUTTON_SELECT,
+
+    BUTTON_UP,
+    BUTTON_DOWN,
+    BUTTON_LEFT,
+    BUTTON_RIGHT,
+
+    BUTTON_COUNT
+};
+
+enum InputState
+{
+    INPUT_UP = 0,
+    INPUT_DOWN
+};
+
+#endif

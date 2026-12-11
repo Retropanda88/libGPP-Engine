@@ -1,0 +1,9 @@
+*.o
+*.a
+*.elf
+*.prx
+*.pbp
+*.PBP
+*.sfo
+*.SFO
+*.exe

@@ -1,0 +1,664 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <SDL/SDL.h>
+#include <engine/engine.h>
+#include <filesystem/fs.h>
+
+const int w = 640;
+const int h = 480;
+
+static int done = 0;
+static int volume = 128;
+
+const int FPS = 60;
+
+Cmixer mixer;
+
+enum PlayerState
+{
+	STATE_STOPPED = 0,
+	STATE_PLAYING,
+	STATE_PAUSED
+};
+
+enum PlayMode
+{
+	MODE_NORMAL = 0,
+	MODE_CONTINUOUS,
+	MODE_RANDOM
+};
+
+static bool hasExtension(const char *filename, const char *ext)
+{
+	size_t lenName = strlen(filename);
+	size_t lenExt = strlen(ext);
+	if (lenName < lenExt)
+		return false;
+	return strcasecmp(filename + lenName - lenExt, ext) == 0;
+}
+
+static void formatTruncated(char *outBuf, size_t outSize, const char *src, size_t maxChars)
+{
+	if (!outBuf || outSize == 0)
+		return;
+	if (!src)
+	{
+		outBuf[0] = '\0';
+		return;
+	}
+
+	if (maxChars >= outSize)
+		maxChars = outSize - 1;
+
+	size_t len = strlen(src);
+	if (len <= maxChars)
+	{
+		snprintf(outBuf, outSize, "%s", src);
+		return;
+	}
+
+	if (maxChars <= 2)
+	{
+		for (size_t i = 0; i < maxChars; i++)
+			outBuf[i] = '.';
+		outBuf[maxChars] = '\0';
+		return;
+	}
+
+	size_t keep = maxChars - 2;
+	memcpy(outBuf, src, keep);
+	outBuf[keep] = '.';
+	outBuf[keep + 1] = '.';
+	outBuf[keep + 2] = '\0';
+}
+
+static int loadAudioFiles(const char *dirPath, char files[][FS_MAX_NAME], int maxFiles)
+{
+	FS_DIR dir;
+	memset(&dir, 0, sizeof(dir));
+
+	if (fs_opendir(&dir, dirPath) < 0)
+	{
+		printf("Aviso: No se pudo abrir el directorio '%s'\n", dirPath);
+		return 0;
+	}
+
+	int count = 0;
+	FS_DIRENT entry;
+	while (count < maxFiles)
+	{
+		memset(&entry, 0, sizeof(entry));
+		int res = fs_readdir(&dir, &entry);
+		if (res != 0)
+			break;
+
+		if (entry.name[0] == '\0')
+			continue;
+
+		if (strcmp(entry.name, ".") == 0 || strcmp(entry.name, "..") == 0)
+			continue;
+
+		if (entry.is_dir == 1)
+			continue;
+
+		if (hasExtension(entry.name, ".mp3") || hasExtension(entry.name, ".wav"))
+		{
+			snprintf(files[count], FS_MAX_NAME, "%s", entry.name);
+			count++;
+		}
+	}
+
+	fs_closedir(&dir);
+	return count;
+}
+
+static SDL_Surface *createSurface16(SDL_Surface *ref, int width, int height)
+{
+	if (ref && ref->format && ref->format->BitsPerPixel == 16)
+	{
+		SDL_PixelFormat *f = ref->format;
+		return SDL_CreateRGBSurface(SDL_SWSURFACE, width, height, 16,
+									f->Rmask, f->Gmask, f->Bmask, f->Amask);
+	}
+	return SDL_CreateRGBSurface(SDL_SWSURFACE, width, height, 16,
+								0xF800, 0x07E0, 0x001F, 0x0000);
+}
+
+static Uint16 mapColor16(SDL_PixelFormat *fmt, Uint8 r, Uint8 g, Uint8 b)
+{
+	if (fmt)
+	{
+		return (Uint16)SDL_MapRGB(fmt, r, g, b);
+	}
+	return (Uint16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+static void fillVerticalGrad16(SDL_Surface *surf, Uint8 r1, Uint8 g1, Uint8 b1, Uint8 r2, Uint8 g2, Uint8 b2)
+{
+	if (!surf || !surf->format || surf->h <= 0)
+		return;
+
+	SDL_Rect band;
+	band.x = 0;
+	band.w = (Uint16)surf->w;
+	band.h = 1;
+
+	for (int y = 0; y < surf->h; y++)
+	{
+		float t = (surf->h > 1) ? (float)y / (float)(surf->h - 1) : 0.0f;
+		Uint8 r = (Uint8)(r1 + (r2 - r1) * t);
+		Uint8 g = (Uint8)(g1 + (g2 - g1) * t);
+		Uint8 b = (Uint8)(b1 + (b2 - b1) * t);
+
+		band.y = (Sint16)y;
+		SDL_FillRect(surf, &band, (Uint32)mapColor16(surf->format, r, g, b));
+	}
+}
+
+static void drawBox16(SDL_Surface *dst, int x, int y, int bw, int bh, Uint16 color16)
+{
+	if (!dst || bw <= 0 || bh <= 0)
+		return;
+	SDL_Rect rect = { (Sint16)x, (Sint16)y, (Uint16)bw, (Uint16)bh };
+	SDL_FillRect(dst, &rect, (Uint32)color16);
+}
+
+static void drawFrame16(SDL_Surface *dst, int x, int y, int bw, int bh, Uint16 outer16, Uint16 inner16)
+{
+	if (!dst || bw <= 2 || bh <= 2)
+		return;
+
+	drawBox16(dst, x, y, bw, 1, outer16);
+	drawBox16(dst, x, y + bh - 1, bw, 1, outer16);
+	drawBox16(dst, x, y, 1, bh, outer16);
+	drawBox16(dst, x + bw - 1, y, 1, bh, outer16);
+
+	if (bw > 6 && bh > 6)
+	{
+		drawBox16(dst, x + 2, y + 2, bw - 4, 1, inner16);
+		drawBox16(dst, x + 2, y + bh - 3, bw - 4, 1, inner16);
+		drawBox16(dst, x + 2, y + 2, 1, bh - 4, inner16);
+		drawBox16(dst, x + bw - 3, y + 2, 1, bh - 4, inner16);
+	}
+}
+
+static void drawScrollbar16(SDL_Surface *dst, int trackX, int trackY, int trackW, int trackH,
+							int totalItems, int visibleItems, int startIndex,
+							Uint16 railColor, Uint16 thumbColor, Uint16 borderColor)
+{
+	if (!dst || trackH <= 4 || trackW <= 2)
+		return;
+
+	drawBox16(dst, trackX, trackY, trackW, trackH, railColor);
+	drawBox16(dst, trackX, trackY, trackW, 1, borderColor);
+	drawBox16(dst, trackX, trackY + trackH - 1, trackW, 1, borderColor);
+	drawBox16(dst, trackX, trackY, 1, trackH, borderColor);
+	drawBox16(dst, trackX + trackW - 1, trackY, 1, trackH, borderColor);
+
+	if (totalItems <= 0)
+		return;
+
+	int innerY = trackY + 2;
+	int innerH = trackH - 4;
+	int thumbH = innerH;
+
+	if (totalItems > visibleItems && visibleItems > 0)
+	{
+		thumbH = (innerH * visibleItems) / totalItems;
+		if (thumbH < 14)
+			thumbH = 14;
+		if (thumbH > innerH)
+			thumbH = innerH;
+	}
+
+	int maxStart = totalItems - visibleItems;
+	int thumbOffset = 0;
+	if (maxStart > 0 && innerH > thumbH)
+	{
+		if (startIndex < 0)
+			startIndex = 0;
+		if (startIndex > maxStart)
+			startIndex = maxStart;
+		thumbOffset = ((innerH - thumbH) * startIndex) / maxStart;
+	}
+
+	drawBox16(dst, trackX + 2, innerY + thumbOffset, trackW - 4, thumbH, thumbColor);
+}
+
+static void blitToLogic(SDL_Surface *src, int x, int y)
+{
+	if (!src || !logic)
+		return;
+	SDL_Rect dstRect = { (Sint16)x, (Sint16)y, 0, 0 };
+	SDL_BlitSurface(src, NULL, logic, &dstRect);
+}
+
+static void playTrackAt(int idx, const char *folder, char files[][FS_MAX_NAME],
+						char *outPath, size_t outPathSize,
+						int *playingIdx, int *selectedIdx, PlayerState *state,
+						PlayMode mode)
+{
+	snprintf(outPath, outPathSize, "%s/%s", folder, files[idx]);
+	// En CONTINUA o ALEATORIA no repetimos indefinidamente la misma pista
+	bool loopFlag = (mode == MODE_NORMAL);
+	mixer.playMusic(outPath, loopFlag);
+	*playingIdx = idx;
+	*selectedIdx = idx;
+	*state = STATE_PLAYING;
+}
+
+static int pickNextTrackIndex(int currentIdx, int total, PlayMode mode)
+{
+	if (total <= 0)
+		return -1;
+	if (total == 1)
+		return 0;
+
+	if (mode == MODE_RANDOM)
+	{
+		int nextIdx = rand() % total;
+		if (nextIdx == currentIdx)
+		{
+			nextIdx = (currentIdx + 1) % total;
+		}
+		return nextIdx;
+	}
+
+	if (currentIdx < 0)
+		return 0;
+	return (currentIdx + 1) % total;
+}
+
+int main()
+{
+	srand((unsigned int)time(NULL));
+
+	Init_Sistem("Retro-HiFi Lab Audio Player");
+	fs_init();
+
+	if (Set_Video(w, h) < 0)
+	{
+		printf("error: Video fail\n");
+		return 1;
+	}
+
+	Input joystick;
+	joystick.init();
+
+	mixer.init(48000, 2, 1024);
+	mixer.setMusicVolume(volume);
+
+	GPP_Font font;
+	font.setFontType(FONT_5);
+
+	SDL_PixelFormat *fmt = (logic != NULL) ? logic->format : NULL;
+
+	const Uint16 colBorderOut   = mapColor16(fmt, 58, 80, 107);
+	const Uint16 colBorderIn    = mapColor16(fmt, 28, 37, 65);
+	const Uint16 colSelFill     = mapColor16(fmt, 27, 59, 90);
+	const Uint16 colCyan        = mapColor16(fmt, 0, 255, 255);
+	const Uint16 colMint        = mapColor16(fmt, 0, 245, 212);
+	const Uint16 colGreenVfd    = mapColor16(fmt, 92, 255, 141);
+	const Uint16 colPlaying     = mapColor16(fmt, 57, 255, 20);
+	const Uint16 colPaused      = mapColor16(fmt, 255, 209, 102);
+	const Uint16 colStopped     = mapColor16(fmt, 255, 85, 85);
+	const Uint16 colPink        = mapColor16(fmt, 255, 0, 127);
+	const Uint16 colBarBg       = mapColor16(fmt, 10, 25, 47);
+	const Uint16 colScrollRail  = mapColor16(fmt, 11, 21, 36);
+	const Uint16 colTitleSub    = mapColor16(fmt, 127, 166, 201);
+	const Uint16 colSectionHdr  = mapColor16(fmt, 141, 153, 174);
+	const Uint16 colTextNormal  = mapColor16(fmt, 224, 225, 221);
+	const Uint16 colTextDim     = mapColor16(fmt, 148, 163, 184);
+	const Uint16 colAquaSoft    = mapColor16(fmt, 168, 218, 220);
+
+	SDL_Surface *bgSurface = createSurface16(logic, w, h);
+	if (bgSurface)
+	{
+		fillVerticalGrad16(bgSurface, 11, 16, 24, 22, 32, 44);
+	}
+
+	const int topX = 24, topY = 42, topW = 592, topH = 148;
+	SDL_Surface *topDisplaySurf = createSurface16(logic, topW, topH);
+	if (topDisplaySurf)
+	{
+		fillVerticalGrad16(topDisplaySurf, 7, 26, 24, 13, 43, 39);
+	}
+
+	const int botX = 24, botY = 202, botW = 592, botH = 236;
+	SDL_Surface *botDisplaySurf = createSurface16(logic, botW, botH);
+	if (botDisplaySurf)
+	{
+		fillVerticalGrad16(botDisplaySurf, 13, 20, 31, 19, 29, 43);
+	}
+
+	const char *musicFolder = "menu/music";
+	const int MAX_TRACKS = 128;
+	char trackFiles[128][FS_MAX_NAME];
+	int trackCount = loadAudioFiles(musicFolder, trackFiles, MAX_TRACKS);
+
+	int selectedIndex = 0;
+	int playingIndex = -1;
+	PlayerState playerState = STATE_STOPPED;
+	PlayMode playMode = MODE_CONTINUOUS;
+	char currentTrackPath[540] = {0};
+
+	int prevUp = 0, prevDown = 0, prevLeft = 0, prevRight = 0;
+	int prevA = 0, prevB = 0, prevX = 0, prevY = 0;
+	int animTick = 0;
+
+	const char *helpText = "UP/DN: LISTA  |  A: PLAY  |  B: PAUSA  |  X: RESUME  |  Y: FADEOUT  |  L/R: VOL  |  MODO: CONTINUA/ALEATORIA";
+	int helpTextLen = (int)strlen(helpText);
+	int approxCharW = 8;
+	int helpTotalW = helpTextLen * approxCharW;
+	int helpScrollX = w;
+
+	while (!done)
+	{
+		cls();
+		joystick.update();
+		animTick++;
+
+		helpScrollX -= 2;
+		if (helpScrollX < -helpTotalW)
+		{
+			helpScrollX = w;
+		}
+
+		int upNow = joystick.isDown(0, BUTTON_UP);
+		int downNow = joystick.isDown(0, BUTTON_DOWN);
+		int leftNow = joystick.isDown(0, BUTTON_LEFT);
+		int rightNow = joystick.isDown(0, BUTTON_RIGHT);
+		int aNow = joystick.isDown(0, BUTTON_A);
+		int bNow = joystick.isDown(0, BUTTON_B);
+		int xNow = joystick.isDown(0, BUTTON_X);
+		int yNow = joystick.isDown(0, BUTTON_Y);
+
+		int pressUp = (upNow && !prevUp);
+		int pressDown = (downNow && !prevDown);
+		int pressA = (aNow && !prevA);
+		int pressB = (bNow && !prevB);
+		int pressX = (xNow && !prevX);
+		int pressY = (yNow && !prevY);
+
+		prevUp = upNow;
+		prevDown = downNow;
+		prevLeft = leftNow;
+		prevRight = rightNow;
+		prevA = aNow;
+		prevB = bNow;
+		prevX = xNow;
+		prevY = yNow;
+
+		if (leftNow && volume > 0)
+		{
+			volume--;
+			mixer.setMusicVolume(volume);
+		}
+		if (rightNow && volume < MAX_VOLUME)
+		{
+			volume++;
+			mixer.setMusicVolume(volume);
+		}
+
+		if (trackCount > 0)
+		{
+			if (pressUp)
+			{
+				selectedIndex--;
+				if (selectedIndex < 0)
+					selectedIndex = trackCount - 1;
+			}
+
+			if (pressDown)
+			{
+				selectedIndex++;
+				if (selectedIndex >= trackCount)
+					selectedIndex = 0;
+			}
+
+			if (pressA)
+			{
+				playTrackAt(selectedIndex, musicFolder, trackFiles,
+							currentTrackPath, sizeof(currentTrackPath),
+							&playingIndex, &selectedIndex, &playerState,
+							playMode);
+			}
+		}
+
+		if (pressB && playerState == STATE_PLAYING)
+		{
+			mixer.pauseMusic();
+			playerState = STATE_PAUSED;
+		}
+
+		if (pressX && playerState == STATE_PAUSED)
+		{
+			mixer.resumeMusic();
+			playerState = STATE_PLAYING;
+		}
+
+		if (pressY && playerState != STATE_STOPPED)
+		{
+			mixer.fadeOutMusic(1200);
+			playerState = STATE_STOPPED;
+			playingIndex = -1;
+		}
+
+		// Avance automatico solo cuando la pista actual realmente termino de reproducirse
+		if (playerState == STATE_PLAYING && trackCount > 0 && !mixer.isMusicPlaying())
+		{
+			if (playMode != MODE_NORMAL)
+			{
+				int nextIdx = pickNextTrackIndex(playingIndex, trackCount, playMode);
+				if (nextIdx >= 0)
+				{
+					playTrackAt(nextIdx, musicFolder, trackFiles,
+								currentTrackPath, sizeof(currentTrackPath),
+								&playingIndex, &selectedIndex, &playerState,
+								playMode);
+				}
+			}
+			else
+			{
+				playerState = STATE_STOPPED;
+				playingIndex = -1;
+			}
+		}
+
+		// =========================================================
+		// DIBUJADO DE FONDO Y PANELES
+		// =========================================================
+		blitToLogic(bgSurface, 0, 0);
+
+		char dirShort[24];
+		formatTruncated(dirShort, sizeof(dirShort), musicFolder, 18);
+
+		font.setColor(colCyan);
+		font.setSize(16);
+		font.printf(logic, 26, 14, "RETRO-HIFI LAB // AUDIO DECK v1.0");
+
+		font.setColor(colTitleSub);
+		font.setSize(13);
+		font.printf(logic, 445, 16, "DIR: %s", dirShort);
+
+		// --- DISPLAY SUPERIOR: PISTA ACTUAL ---
+		blitToLogic(topDisplaySurf, topX, topY);
+		drawFrame16(logic, topX, topY, topW, topH, colBorderOut, colBorderIn);
+
+		const char *rawPlayingName = (playingIndex >= 0) ? trackFiles[playingIndex] : "--- SIN REPRODUCCION ---";
+		char nowPlayingShort[40];
+		formatTruncated(nowPlayingShort, sizeof(nowPlayingShort), rawPlayingName, 34);
+
+		const char *formatBadge = "[IDLE]";
+		if (playingIndex >= 0)
+		{
+			formatBadge = hasExtension(rawPlayingName, ".mp3") ? "[MP3 STREAM]" : "[WAV PCM]";
+		}
+
+		const char *statusLabel = "STOPPED";
+		Uint16 statusColor = colStopped;
+		if (playerState == STATE_PLAYING)
+		{
+			statusLabel = "PLAYING >>";
+			statusColor = colPlaying;
+		}
+		else if (playerState == STATE_PAUSED)
+		{
+			statusLabel = "PAUSED  ||";
+			statusColor = colPaused;
+		}
+
+		const char *modeLabel = "NORMAL";
+		Uint16 modeColor = colTextDim;
+		if (playMode == MODE_CONTINUOUS)
+		{
+			modeLabel = "CONTINUA";
+			modeColor = colMint;
+		}
+		else if (playMode == MODE_RANDOM)
+		{
+			modeLabel = "ALEATORIA";
+			modeColor = colPink;
+		}
+
+		font.setColor(statusColor);
+		font.setSize(14);
+		font.printf(logic, topX + 18, topY + 16, "STATUS: %s", statusLabel);
+
+		font.setColor(modeColor);
+		font.setSize(13);
+		font.printf(logic, topX + 245, topY + 17, "MODO:%s", modeLabel);
+
+		font.setColor(colCyan);
+		font.setSize(14);
+		font.printf(logic, topX + 430, topY + 16, "%s", formatBadge);
+
+		font.setColor(colGreenVfd);
+		font.setSize(18);
+		font.printf(logic, topX + 18, topY + 48, "> %s", nowPlayingShort);
+
+		font.setColor(colAquaSoft);
+		font.setSize(13);
+		font.printf(logic, topX + 18, topY + 90, "VOL:");
+		drawBox16(logic, topX + 58, topY + 90, 156, 12, colBarBg);
+		int volBarW = (volume * 152) / MAX_VOLUME;
+		if (volBarW > 0)
+			drawBox16(logic, topX + 60, topY + 92, volBarW, 8, colMint);
+		font.printf(logic, topX + 224, topY + 90, "%3d%%", (volume * 100) / MAX_VOLUME);
+
+		int eqStartX = topX + 355;
+		int eqBaseY = topY + 132;
+		for (int b = 0; b < 14; b++)
+		{
+			int barH = 4;
+			if (playerState == STATE_PLAYING)
+			{
+				barH = 6 + (((animTick * 3 + b * 17) % 34));
+			}
+			else if (playerState == STATE_PAUSED)
+			{
+				barH = 10 + (b % 4) * 3;
+			}
+			Uint16 barColor = (barH > 26) ? colPink : colMint;
+			drawBox16(logic, eqStartX + (b * 15), eqBaseY - barH, 10, barH, barColor);
+		}
+
+		// --- DISPLAY INFERIOR: LISTA DE CANCIONES + SCROLLBAR ---
+		blitToLogic(botDisplaySurf, botX, botY);
+		drawFrame16(logic, botX, botY, botW, botH, colBorderOut, colBorderIn);
+
+		const int maxVisible = 6;
+		int startIdx = 0;
+		if (trackCount > maxVisible && selectedIndex >= maxVisible)
+		{
+			startIdx = selectedIndex - maxVisible + 1;
+			if (startIdx > trackCount - maxVisible)
+				startIdx = trackCount - maxVisible;
+		}
+
+		const int sbW = 12;
+		const int sbX = botX + botW - sbW - 10;
+		const int sbY = botY + 34;
+		const int sbH = botH - 46;
+
+		font.setColor(colSectionHdr);
+		font.setSize(13);
+		font.printf(logic, botX + 18, botY + 14, "-- PISTAS DISPONIBLES (%d) --", trackCount);
+
+		if (trackCount > 0)
+		{
+			font.setColor(colTextDim);
+			font.setSize(12);
+			font.printf(logic, botX + 430, botY + 14, "%02d/%02d", selectedIndex + 1, trackCount);
+		}
+
+		drawScrollbar16(logic, sbX, sbY, sbW, sbH, trackCount, maxVisible, startIdx,
+						colScrollRail, colCyan, colBorderOut);
+
+		if (trackCount == 0)
+		{
+			font.setColor(colPaused);
+			font.setSize(15);
+			font.printf(logic, botX + 20, botY + 64, "No se encontraron archivos .mp3 o .wav");
+		}
+		else
+		{
+			int rowAreaW = (sbX - 10) - (botX + 10);
+
+			for (int i = 0; i < maxVisible && (startIdx + i) < trackCount; i++)
+			{
+				int idx = startIdx + i;
+				int rowY = botY + 40 + (i * 30);
+				bool isSel = (idx == selectedIndex);
+				bool isPlay = (idx == playingIndex);
+
+				if (isSel)
+				{
+					drawBox16(logic, botX + 10, rowY - 4, rowAreaW, 24, colSelFill);
+					drawBox16(logic, botX + 10, rowY - 4, rowAreaW, 1, colCyan);
+					drawBox16(logic, botX + 10, rowY + 20, rowAreaW, 1, colCyan);
+				}
+
+				if (isSel)
+					font.setColor(colCyan);
+				else if (isPlay)
+					font.setColor(colPlaying);
+				else
+					font.setColor(colTextNormal);
+
+				const char *cursor = isSel ? ">>" : "  ";
+				const char *playMark = isPlay ? " [ON]" : "";
+				size_t maxNameChars = isPlay ? 36 : 42;
+
+				char nameShort[FS_MAX_NAME];
+				formatTruncated(nameShort, sizeof(nameShort), trackFiles[idx], maxNameChars);
+
+				font.setSize(15);
+				font.printf(logic, botX + 16, rowY, "%s %02d. %s%s", cursor, idx + 1, nameShort, playMark);
+			}
+		}
+
+		drawBox16(logic, 24, 446, w - 48, 22, mapColor16(fmt, 12, 18, 28));
+		font.setColor(colTextDim);
+		font.setSize(13);
+		font.printf(logic, helpScrollX, 451, "%s", helpText);
+
+		Render();
+		Fps_sincronizar(FPS);
+	}
+
+	if (bgSurface)
+		SDL_FreeSurface(bgSurface);
+	if (topDisplaySurf)
+		SDL_FreeSurface(topDisplaySurf);
+	if (botDisplaySurf)
+		SDL_FreeSurface(botDisplaySurf);
+
+	off_video();
+	shoutdown_sistem();
+
+	return 0;
+}
